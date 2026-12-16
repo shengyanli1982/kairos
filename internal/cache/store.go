@@ -1,123 +1,86 @@
 package cache
 
 import (
-	"sync"
-
 	"github.com/cespare/xxhash/v2"
 )
 
-// 定义常量
-// Define constants
 const (
-	// segmentCount 是 Segment 的数量
-	// segmentCount is the number of Segments
+	// segmentCount 分片数量（256）
 	segmentCount = uint64(1 << 8)
 
-	// segmentsOptVal 是 segmentCount 减 1，用于优化
-	// segmentsOptVal is segmentCount minus 1, used for optimization
+	// segmentsOptVal 用于哈希取模的掩码值
 	segmentsOptVal = segmentCount - 1
 )
 
-// Cache 结构体
-// Cache struct
+// Cache 基于分片的高并发键值缓存
 type Cache struct {
-	// segments 是一个 Segment 的切片
-	// segments is a slice of Segments
 	segments []*Segment
 }
 
-// NewCache 函数创建并返回一个新的 Cache 实例
-// The NewCache function creates and returns a new Cache instance
+// NewCache 创建一个新的 Cache 实例
 func NewCache() *Cache {
-	// 创建一个 Segment 的切片
-	// Create a slice of Segments
 	segments := make([]*Segment, segmentCount)
-
-	// 为每个 Segment 创建一个新的 Segment 实例
-	// Create a new Segment instance for each Segment
 	for i := uint64(0); i < segmentCount; i++ {
 		segments[i] = NewSegment()
 	}
 
-	// 返回一个新的 Cache 实例
-	// Return a new Cache instance
 	return &Cache{
 		segments: segments,
 	}
 }
 
-// Get 方法根据给定的键从 Cache 中获取值
-// The Get method gets the value from Cache based on the given key
+// Get 根据键获取值
 func (c *Cache) Get(key string) (value any, ok bool) {
-	// 使用 xxhash.Sum64String 函数计算键的哈希值，然后与 segmentsOptVal 进行与操作，得到索引
-	// Use the xxhash.Sum64String function to calculate the hash value of the key, then perform a bitwise AND operation with segmentsOptVal to get the index
 	return c.segments[xxhash.Sum64String(key)&segmentsOptVal].Get(key)
 }
 
-// Set 方法将给定的键值对设置到 Cache 中
-// The Set method sets the given key-value pair to Cache
+// Set 设置键值对
 func (c *Cache) Set(key string, value any) {
-	// 使用 xxhash.Sum64String 函数计算键的哈希值，然后与 segmentsOptVal 进行与操作，得到索引
-	// Use the xxhash.Sum64String function to calculate the hash value of the key, then perform a bitwise AND operation with segmentsOptVal to get the index
 	c.segments[xxhash.Sum64String(key)&segmentsOptVal].Set(key, value)
 }
 
-// Delete 方法从 Cache 中删除给定的键
-// The Delete method deletes the given key from Cache
-func (c *Cache) Delete(key string) {
-	// 使用 xxhash.Sum64String 函数计算键的哈希值，然后与 segmentsOptVal 进行与操作，得到索引
-	// Use the xxhash.Sum64String function to calculate the hash value of the key, then perform a bitwise AND operation with segmentsOptVal to get the index
-	c.segments[xxhash.Sum64String(key)&segmentsOptVal].Delete(key)
+// Delete 删除指定键，返回被移除的值与胜出标志。
+func (c *Cache) Delete(key string) (value any, deleted bool) {
+	return c.segments[xxhash.Sum64String(key)&segmentsOptVal].Delete(key)
 }
 
-// Count 方法返回 Cache 中的键值对数量
-// The Count method returns the number of key-value pairs in Cache
-func (c *Cache) Count() int {
-	// 定义一个变量 count，用于存储键值对的数量
-	// Define a variable count to store the number of key-value pairs
-	count := 0
+// GetWith 在段锁临界区内读取指定键的值（fn 限制同 Segment.GetWith）。
+func (c *Cache) GetWith(key string, fn func(value any)) (ok bool) {
+	return c.segments[xxhash.Sum64String(key)&segmentsOptVal].GetWith(key, fn)
+}
 
-	// 遍历所有的 Segment，并将每个 Segment 中的键值对数量加到 count 上
-	// Traverse all Segments and add the number of key-value pairs in each Segment to count
+// Range 顺序遍历全部分片，对每个键值对执行 fn（fn 限制同 Segment.Range）。
+// 内部原语：仅供包内快照消费，禁止对外导出。
+func (c *Cache) Range(fn func(key string, value any)) {
+	for i := uint64(0); i < segmentCount; i++ {
+		c.segments[i].Range(fn)
+	}
+}
+
+// SetNX 段锁内原子抢占写入。
+func (c *Cache) SetNX(key string, value any) (actual any, loaded bool) {
+	return c.segments[xxhash.Sum64String(key)&segmentsOptVal].SetNX(key, value)
+}
+
+// DeleteIf 段锁内条件删除（match 限制同 Segment.DeleteIf）。
+func (c *Cache) DeleteIf(key string, match func(v any) bool) (deleted bool) {
+	return c.segments[xxhash.Sum64String(key)&segmentsOptVal].DeleteIf(key, match)
+}
+
+// Drain 顺序遍历全部分片逐段 Drain，汇总返回全部摘除的值。
+func (c *Cache) Drain() []any {
+	values := make([]any, 0)
+	for i := uint64(0); i < segmentCount; i++ {
+		values = append(values, c.segments[i].Drain()...)
+	}
+	return values
+}
+
+// Count 返回缓存中的键值对总数
+func (c *Cache) Count() int {
+	count := 0
 	for i := uint64(0); i < segmentCount; i++ {
 		count += c.segments[i].Count()
 	}
-
-	// 返回 count
-	// Return count
 	return count
-}
-
-// Cleanup 方法遍历 Cache 中的所有键值对，并对每个值执行给定的函数，然后删除该键值对
-// The Cleanup method traverses all key-value pairs in Cache, performs the given function on each value, and then deletes the key-value pair
-func (c *Cache) Cleanup(fn func(value any)) {
-	// 定义一个 WaitGroup
-	// Define a WaitGroup
-	wg := sync.WaitGroup{}
-
-	// 遍历所有的 Segment
-	// Traverse all Segments
-	for i := uint64(0); i < segmentCount; i++ {
-
-		// 增加 WaitGroup 的计数
-		// Increase the count of WaitGroup
-		wg.Add(1)
-
-		// 在一个新的 goroutine 中执行 Cleanup 方法
-		// Execute the Cleanup method in a new goroutine
-		go func(idx uint64) {
-			// 在函数结束时调用 Done 方法，减少 WaitGroup 的计数
-			// Call the Done method at the end of the function to decrease the count of WaitGroup
-			defer wg.Done()
-
-			// 对每个 Segment 执行 Cleanup 方法
-			// Execute the Cleanup method for each Segment
-			c.segments[idx].Cleanup(fn)
-
-		}(i)
-	}
-
-	// 等待所有的 goroutine 完成
-	// Wait for all goroutines to complete
-	wg.Wait()
 }
