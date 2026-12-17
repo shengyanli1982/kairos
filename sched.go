@@ -10,341 +10,310 @@ import (
 	"github.com/shengyanli1982/kairos/internal/cache"
 )
 
-// 定义两个全局的错误变量
-// Define two global error variables
 var (
-	// ErrorSchedulerNotRunning 是一个错误，表示调度器没有运行。
-	// ErrorSchedulerNotRunning is an error indicating that the scheduler is not running.
-	ErrorSchedulerNotRunning = errors.New("scheduler not running")
+	ErrSchedulerNotRunning = errors.New("scheduler not running")
 )
 
-// Scheduler 结构体定义了一个调度器，它包含了一些用于任务调度的关键字段。
-// The Scheduler struct defines a scheduler, which contains some key fields for task scheduling.
+// Scheduler 任务调度器，管理任务的添加、执行和删除
 type Scheduler struct {
-	// running 是一个布尔值，用于标记调度器是否正在运行。
-	// running is a boolean value used to mark whether the scheduler is running.
+	// mu Set/Stop 互斥锁：SetAt/add 持 RLock，Stop 持 Lock。锁序单向 mu → 段锁，禁止反向路径。
+	mu      sync.RWMutex
 	running atomic.Bool
+	cfg     *Config
 
-	// cfg 是一个指向 Config 结构体的指针，用于存储调度器的配置信息。
-	// cfg is a pointer to the Config struct, used to store the configuration information of the scheduler.
-	cfg *Config
-
-	// taskCache 是一个指向 cache.Cache 结构体的指针，用于存储已经调度的任务。
-	// taskCache is a pointer to the cache.Cache struct, used to store the scheduled tasks.
 	taskCache *cache.Cache
-
-	// uniqCache 是一个指向 cache.Cache 结构体的指针，用于存储唯一的任务。
-	// uniqCache is a pointer to the cache.Cache struct, used to store unique tasks.
 	uniqCache *cache.Cache
-
-	// ctx 是一个 context.Context 类型的变量，用于存储调度器的上下文信息。
-	// ctx is a variable of type context.Context, used to store the context information of the scheduler.
-	ctx context.Context
-
-	// cancel 是一个 context.CancelFunc 类型的函数，用于取消调度器的上下文。
-	// cancel is a function of type context.CancelFunc, used to cancel the context of the scheduler.
-	cancel context.CancelFunc
-
-	// once 是一个 sync.Once 类型的变量，用于确保某个操作只执行一次。
-	// once is a variable of type sync.Once, used to ensure that a certain operation is performed only once.
-	once sync.Once
+	ctx       context.Context
+	cancel    context.CancelFunc
+	once      sync.Once
 }
 
-// New 是一个函数，接收一个指向 Config 结构体的指针作为参数，返回一个新的 Scheduler 结构体指针。
-// New is a function that takes a pointer to a Config struct as a parameter and returns a new pointer to a Scheduler struct.
+// New 创建并启动一个新的调度器
 func New(conf *Config) *Scheduler {
-	// 首先，我们检查传入的配置是否有效，如果无效，将返回一个默认的配置。
-	// First, we check if the passed configuration is valid, if not, a default configuration will be returned.
 	conf = isConfigValid(conf)
 
-	// 然后，我们创建一个新的 Scheduler 结构体，并初始化它的字段。
-	// Then, we create a new Scheduler struct and initialize its fields.
 	s := &Scheduler{
-		// running 字段被设置为一个 atomic.Bool 类型的值。
-		// The running field is set to a value of type atomic.Bool.
-		running: atomic.Bool{},
-
-		// cfg 字段被设置为传入的配置。
-		// The cfg field is set to the passed configuration.
-		cfg: conf,
-
-		// taskCache 字段被设置为一个新的 Cache 结构体。
-		// The taskCache field is set to a new Cache struct.
+		running:   atomic.Bool{},
+		cfg:       conf,
 		taskCache: cache.NewCache(),
-
-		// uniqCache 字段被设置为一个新的 Cache 结构体。
-		// The uniqCache field is set to a new Cache struct.
 		uniqCache: cache.NewCache(),
-
-		// once 字段被设置为一个新的 Once 结构体。
-		// The once field is set to a new Once struct.
-		once: sync.Once{},
+		once:      sync.Once{},
 	}
 
-	// ctx 和 cancel 字段被设置为一个新的带取消功能的上下文。
-	// The ctx and cancel fields are set to a new context with cancellation.
 	s.ctx, s.cancel = context.WithCancel(context.Background())
-
-	// 我们将 running 字段设置为 true，表示调度器已经开始运行。
-	// we set the running field to true, indicating that the scheduler has started running.
 	s.running.Store(true)
 
-	// 最后，我们返回新创建的 Scheduler 结构体的指针。
-	// Finally, we return the pointer to the newly created Scheduler struct.
 	return s
 }
 
-// Stop 是一个方法，用于停止调度器的所有任务。
-// Stop is a method used to stop all tasks of the scheduler.
+// Stop 停止调度器，两阶段清理全部任务并清空缓存（幂等，sync.Once）。
+// 阶段一：锁内摘除全部 TaskRef（纯内存操作）。
+// 阶段二：锁外逐任务 teardown（Cancel → Disarm → Wait → reset → Put → 回调）。
 func (s *Scheduler) Stop() {
-	// 使用 sync.Once 确保停止操作只执行一次。
-	// Use sync.Once to ensure that the stop operation is performed only once.
 	s.once.Do(func() {
-		// 将 running 字段设置为 false，表示调度器已经停止。
-		// Set the running field to false, indicating that the scheduler has stopped.
+		// 阶段一：锁内摘除（纯内存操作，无等待/回调）
+		s.mu.Lock()
 		s.running.Store(false)
-
-		// 调用 cancel 函数来取消调度器的上下文，从而停止所有任务。
-		// Call the cancel function to cancel the context of the scheduler, thereby stopping all tasks.
 		s.cancel()
+		refs := s.taskCache.Drain()
+		s.mu.Unlock()
 
-		// 清理 taskCache，取消所有已经调度的任务。
-		// Clean up taskCache, cancel all scheduled tasks.
-		s.taskCache.Cleanup(func(data any) {
-			// 将数据转换为任务引用。
-			// Convert the data to a task reference.
+		// 阶段二：锁外胜出者 teardown 循环
+		for _, data := range refs {
 			taskRef := data.(*TaskRef)
+			task := taskRef.task
 
-			// 取消任务。
-			// Cancel the task.
-			taskRef.task.Cancel()
+			task.Cancel()
+			task.Disarm()
 
-			// 取消父引用的上下文。
-			// Cancel the context of the parent reference.
-			taskRef.parentRef.cancel()
+			// id+name 快照先于 reset（回调数据自持）
+			id := task.GetMetadata().GetID()
+			name := task.GetMetadata().GetName()
 
-			// 等待任务完成。
-			// Wait for the task to complete.
-			taskRef.task.Wait()
+			task.Wait()
 
-			// 重置任务引用。
-			// Reset the task reference.
+			// 胜出者补齐 Task 侧 teardown：reset 在摘除后、Put 前
+			task.reset()
+			taskPool.Put(task)
+
 			taskRef.Reset()
-
-			// 将任务引用放回到任务引用池中。
-			// Put the task reference back into the task reference pool.
 			taskRefPool.Put(taskRef)
-		})
 
-		// 如果调度器的配置中 uniqued 为 true
-		// If uniqued in the scheduler's configuration is true
+			// safeCall 逐个收口：一个回调 panic 不中断其余清理
+			safeCall(func() {
+				s.cfg.callback.OnTaskRemoved(id, name)
+			})
+		}
+
+		// uniqued 模式：uniqCache 整表 Drain 丢弃
 		if s.cfg.uniqued {
-			// 调用 uniqCache 的 Cleanup 方法，清理其中的所有任务
-			// Call the Cleanup method of uniqCache to clean up all the tasks in it
-			s.uniqCache.Cleanup(func(value any) {})
+			s.uniqCache.Drain()
 		}
 	})
 }
 
-// add 是一个方法，用于向调度器添加新的任务。
-// add is a method used to add new tasks to the scheduler.
-func (s *Scheduler) add(ctx context.Context, cancel context.CancelFunc, name string, handleFunc TaskHandleFunc) string {
-	// 如果调度器的配置中 uniqued 为 true
-	// If uniqued in the scheduler's configuration is true
+// add 向调度器添加新任务。uniqued 模式下同名并发 Set 恰有一个胜者，
+// 重复注册返回 (胜者 id, duplicated=true)。execAt 为计划触发时间。
+// 装配顺序：构建 task → done/owner 注入 → deadline 装配 → taskRef 装配 →
+// wg.Add(1) → taskCache.Set 占位发布 → uniqCache.SetNX 原子抢占 → spawn executor。
+// add() 由 SetAt 在 s.mu.RLock 临界区内调用，本函数内禁止再加 mu、禁止调用任何回调。
+func (s *Scheduler) add(name string, handleFunc TaskHandleFunc, execAt time.Time) (taskID string, duplicated bool) {
+	// 构建 task（不启动），ctx 固定 s.ctx
+	task := newTask(s.ctx, name, handleFunc)
+	task.registered = true
+	task.execTimeout = s.cfg.execTimeout
+	taskID = task.GetMetadata().GetID()
+
+	// done 装配期新分配（cap=1，每生命周期一次性）
+	done := make(chan TaskResult, 1)
+
+	// 投递态注入（发布之前装配）：done/owner 仅被 executor 消费
+	task.done = done
+	task.owner = s
+
+	// taskRef 装配必须在占位发布之前
+	taskRef := taskRefPool.Get().(*TaskRef)
+	taskRef.task = task
+	taskRef.done = done
+	taskRef.execAt = execAt
+
+	// deadline 装配：AfterFunc 触发即调 cc(DeadlineExceeded)，cc 按值捕获 task.cancel。
+	// 必须先于占位发布。过去时间 execAt 异步立即触发。
+	cc := task.cancel
+	task.timer = time.AfterFunc(time.Until(execAt), func() { cc(context.DeadlineExceeded) })
+
+	// wg.Add(1) 前移至装配期（发布之前）：发布后 wg 计数恒 ≥1
+	task.wg.Add(1)
+
+	// 占位发布前置：taskCache.Set 先于 SetNX，消除 TOCTOU
+	s.taskCache.Set(taskID, taskRef)
+
+	// uniqued 模式：SetNX 原子抢占，同名并发 Set 恰有一个胜者。
+	// 命中后经 taskCache 校验映射存活：死亡则 DeleteIf 清理陈旧映射 → 单次重试。
 	if s.cfg.uniqued {
-		// 从 uniqCache 中获取任务
-		// Get the task from uniqCache
-		if data, ok := s.uniqCache.Get(name); ok {
-			// 获取任务的 ID
-			// Get the ID of the task
-			taskID := data.(string)
-
-			// 调用回调函数，通知任务已经存在。
-			// Call the callback function to notify that the task already exists.
-			s.cfg.callback.OnTaskDuplicated(taskID, name)
-
-			// 返回任务的 ID。
-			// Return the ID of the task.
-			return taskID
+		actual, loaded := s.uniqCache.SetNX(name, taskID)
+		if loaded {
+			winnerID, _ := actual.(string)
+			if !s.isTaskAlive(winnerID) {
+				s.uniqCache.DeleteIf(name, func(v any) bool {
+					vid, _ := v.(string)
+					return vid == winnerID
+				})
+				actual, loaded = s.uniqCache.SetNX(name, taskID)
+			}
+			if loaded {
+				// 摘占位：与外部 Delete 按 taskCache.Delete 抢删定胜负
+				if data, won := s.taskCache.Delete(taskID); won {
+					ref := data.(*TaskRef)
+					// 本地胜出：Disarm → Cancel → reset → Put，释放调度器侧资源
+					task.Disarm()
+					task.Cancel()
+					task.reset()
+					taskPool.Put(task)
+					ref.Reset()
+					taskRefPool.Put(ref)
+				} else {
+					// 外部胜出者已全责 teardown；败者仅补 wg.Done 解锁外部 Wait
+					task.wg.Done()
+				}
+				return actual.(string), true
+			}
+			// 陈旧映射清理后重试胜出：占位已发布，继续 spawn
 		}
 	}
 
-	// 创建一个新的任务，并设置任务执行后和任务完成后的回调函数。
-	// Create a new task, and set the callback functions after the task is executed and after the task is finished.
-	task := NewTask(ctx, name, handleFunc).
-		// 设置任务执行后的回调函数。
-		// Set the callback function after the task is executed.
-		onExecuted(s.cfg.callback.OnTaskExecuted).
+	// 发布先于 spawn
+	go task.executor()
 
-		// 设置任务完成后的回调函数。
-		// Set the callback function after the task is finished.
-		onFinished(func(metadata *TaskMetadata) {
-			// 任务完成后，从调度器中删除该任务。
-			// After the task is finished, delete the task from the scheduler.
-			s.Delete(metadata.GetID())
-		})
-
-	// 获取任务的 ID。
-	// Get the ID of the task.
-	taskID := task.GetMetadata().GetID()
-
-	// 如果调度器的配置中 uniqued 为 true
-	// If uniqued in the scheduler's configuration is true
-	if s.cfg.uniqued {
-		// 在 uniqCache 中设置该任务的 ID
-		// Set the ID of the task in uniqCache
-		s.uniqCache.Set(name, taskID)
-	}
-
-	// 从任务引用池中获取一个任务引用。
-	// Get a task reference from the task reference pool.
-	taskRef := taskRefPool.Get().(*TaskRef)
-
-	// 设置任务引用的父引用的上下文。
-	// Set the context of the parent reference of the task reference.
-	taskRef.parentRef.ctx = ctx
-
-	// 设置任务引用的父引用的取消函数。
-	// Set the cancel function of the parent reference of the task reference.
-	taskRef.parentRef.cancel = cancel
-
-	// 设置任务引用的任务。
-	// Set the task of the task reference.
-	taskRef.task = task
-
-	// 在任务缓存中设置任务引用。
-	// Set the task reference in the task cache.
-	s.taskCache.Set(taskID, taskRef)
-
-	// 返回任务的 ID。
-	// Return the ID of the task.
-	return taskID
+	return taskID, false
 }
 
-// SetAt 是一个方法，用于在指定时间执行任务。
-// SetAt is a method used to execute tasks at a specified time.
+// isTaskAlive 校验 taskID 是否仍在 taskCache 中存活（陈旧映射判定的唯一依据）。
+func (s *Scheduler) isTaskAlive(taskID string) bool {
+	return s.taskCache.GetWith(taskID, func(any) {})
+}
+
+// SetAt 在指定时间执行任务。uniqued 模式下同名任务存活期间返回既有任务 ID，
+// 并触发 OnTaskDuplicated；否则注册新任务并触发 OnTaskAdded。
+// 注册全程持 s.mu.RLock，与 Stop 的 Lock 互斥。
+// 回调在 RUnlock 之后分派，禁止在 RLock 内触发（防递归读锁死锁）。
 func (s *Scheduler) SetAt(name string, handleFunc TaskHandleFunc, execAt time.Time) (string, error) {
-	// 如果调度器没有运行
-	// If the scheduler is not running
+	// 注册全程持 RLock；所有 return 路径显式配对 RUnlock
+	s.mu.RLock()
 	if !s.running.Load() {
-		// 返回空字符串和一个表示调度器没有运行的错误
-		// Return an empty string and an error indicating that the scheduler is not running
-		return "", ErrorSchedulerNotRunning
+		s.mu.RUnlock()
+		return "", ErrSchedulerNotRunning
 	}
 
-	// 创建一个新的上下文，该上下文将在指定时间被取消。
-	// Create a new context that will be cancelled at the specified time.
-	ctx, cancel := context.WithDeadline(s.ctx, execAt)
+	taskID, duplicated := s.add(name, handleFunc, execAt)
+	s.mu.RUnlock()
 
-	// 添加一个新的任务到调度器，并获取任务的 ID。
-	// Add a new task to the scheduler and get the ID of the task.
-	taskID := s.add(ctx, cancel, name, handleFunc)
+	// 回调分派严格位于 RUnlock 之后，两分支互斥
+	if duplicated {
+		s.cfg.callback.OnTaskDuplicated(taskID, name)
+	} else {
+		s.cfg.callback.OnTaskAdded(taskID, name, execAt)
+	}
 
-	// 调用回调函数，通知任务已被添加。
-	// Call the callback function to notify that the task has been added.
-	s.cfg.callback.OnTaskAdded(taskID, name, execAt)
-
-	// 返回任务的 ID。
-	// Return the ID of the task.
 	return taskID, nil
 }
 
-// Set 是一个方法，用于在指定的延迟后执行任务。
-// Set is a method used to execute tasks after a specified delay.
+// Set 在指定延迟后执行任务
 func (s *Scheduler) Set(name string, handleFunc TaskHandleFunc, delay time.Duration) (string, error) {
-	// 调用 SetAt 方法，将当前时间加上指定的延迟作为执行时间。
-	// Call the SetAt method, adding the specified delay to the current time as the execution time.
 	return s.SetAt(name, handleFunc, time.Now().Add(delay))
 }
 
-// Get 是一个方法，用于获取指定 ID 的任务。
-// Get is a method used to get the task with the specified ID.
+// Get 获取指定 ID 的任务。ref.task 经 GetWith 在段锁临界区内读取。
+// 返回的 *Task 仅在任务注册期间有效；任务完成/移除后对象回池复用，
+// 禁止长期持有陈旧句柄，应改经 Done(id) 或 Delete(id) 按 ID 操作。
 func (s *Scheduler) Get(id string) (*Task, error) {
-	// 如果调度器没有运行
-	// If the scheduler is not running
 	if !s.running.Load() {
-		// 返回 nil 和一个表示调度器没有运行的错误
-		// Return nil and an error indicating that the scheduler is not running
-		return nil, ErrorSchedulerNotRunning
+		return nil, ErrSchedulerNotRunning
 	}
 
-	// 从 taskCache 中获取任务。
-	// Get the data from taskCache.
-	if data, ok := s.taskCache.Get(id); ok {
-		// 如果任务存在，返回任务。
-		// If the task exists, return the task.
-		return data.(*TaskRef).task, nil
+	var task *Task
+	ok := s.taskCache.GetWith(id, func(value any) {
+		task = value.(*TaskRef).task
+	})
+	if !ok {
+		return nil, ErrTaskNotFound
 	}
 
-	// 如果任务不存在，返回 nil。
-	// If the task does not exist, return nil.
-	return nil, ErrorTaskNotFound
+	return task, nil
 }
 
-// Delete 是一个方法，用于删除指定 ID 的任务。
-// Delete is a method used to delete the task with the specified ID.
-func (s *Scheduler) Delete(id string) {
-	// 如果调度器没有运行
-	// If the scheduler is not running
+// GetByName 按名称反查任务（仅 uniqued 模式有意义）。
+// 流程：running 检查 → uniqCache.Get(name) → 复用 Get(id)。
+// 返回的 *Task 与 Get 同级，仅在任务注册期间有效，禁止长期持有陈旧句柄。
+func (s *Scheduler) GetByName(name string) (*Task, error) {
 	if !s.running.Load() {
-		// 直接返回，不执行后续的代码
-		// Return directly, do not execute the following code
+		return nil, ErrSchedulerNotRunning
+	}
+
+	data, ok := s.uniqCache.Get(name)
+	if !ok {
+		return nil, ErrTaskNotFound
+	}
+
+	return s.Get(data.(string))
+}
+
+// List 返回当前注册任务的元数据视图。
+// 一致性语义：逐段一致视图，非全局原子快照——遍历期间并发注册/删除的任务可能纳入或遗漏。
+// Stop 后返回空视图，不检查 running 状态。
+func (s *Scheduler) List() []TaskInfo {
+	infos := make([]TaskInfo, 0)
+	s.taskCache.Range(func(key string, value any) {
+		ref := value.(*TaskRef)
+		infos = append(infos, TaskInfo{ID: key, Name: ref.task.metadata.name, ExecAt: ref.execAt})
+	})
+	return infos
+}
+
+// Done 返回指定任务的结果通道。
+// 注册期内取出 cap-1 只读 channel；任务完成/移除后返回 ErrTaskNotFound；
+// chan 取出后即使对象回池，chan 及其缓冲结果永久有效。
+// 每生命周期恰好一次投递，覆盖全部退出路径，cap=1 + 单次投递 → 零泄漏。
+// ref.done 经 GetWith 在段锁临界区内读取，禁止锁外读。
+func (s *Scheduler) Done(id string) (<-chan TaskResult, error) {
+	if !s.running.Load() {
+		return nil, ErrSchedulerNotRunning
+	}
+
+	var ch chan TaskResult
+	ok := s.taskCache.GetWith(id, func(value any) {
+		ch = value.(*TaskRef).done
+	})
+	if !ok {
+		return nil, ErrTaskNotFound
+	}
+
+	return ch, nil
+}
+
+// Delete 删除指定 ID 的任务。原子抢删定胜负，胜出者独享 teardown，败者零动作。
+// 流程：抢删 → 败者 return → 胜出者 Cancel → Disarm → name 快照 →
+// uniqCache.DeleteIf → Wait → reset+Put → TaskRef.Reset+Put → OnTaskRemoved。
+func (s *Scheduler) Delete(id string) {
+	if !s.running.Load() {
 		return
 	}
 
-	// 从 taskCache 中获取任务。
-	// Get the task from taskCache.
-	if data, ok := s.taskCache.Get(id); ok {
-		// 如果获取成功，将数据转换为 Task 类型。
-		// If the retrieval is successful, convert the data to the Task type.
-		taskRef := data.(*TaskRef)
-
-		// 调用任务的 Cancel 方法来取消任务。
-		// Call the Cancel method of the task to cancel the task.
-		taskRef.task.Cancel()
-
-		// 调用父引用的 cancel 函数来取消上下文。
-		// Call the cancel function of the parent reference to cancel the context.
-		taskRef.parentRef.cancel()
-
-		// 获取任务的名称。
-		// Get the name of the task.
-		taskName := taskRef.task.GetMetadata().GetName()
-
-		// 从任务缓存中删除这个任务。
-		// Delete this task from the task cache.
-		s.taskCache.Delete(id)
-
-		// 调用任务的 Wait 方法来等待任务完成。
-		// Call the Wait method of the task to wait for the task to complete.
-		taskRef.task.Wait()
-
-		// 重置任务引用。
-		// Reset the task reference.
-		taskRef.Reset()
-
-		// 将任务引用放回任务引用池。
-		// Put the task reference back into the task reference pool.
-		taskRefPool.Put(taskRef)
-
-		// 调用回调函数，通知任务已经被删除。
-		// Call the callback function to notify that the task has been deleted.
-		s.cfg.callback.OnTaskRemoved(id, taskName)
-
-		// 如果调度器的配置中 uniqued 为 true
-		// If uniqued in the scheduler's configuration is true
-		if s.cfg.uniqued {
-			// 从 uniqCache 中删除指定名称的任务
-			// Delete the task with the specified name from uniqCache
-			s.uniqCache.Delete(taskName)
-		}
+	data, won := s.taskCache.Delete(id)
+	if !won {
+		return
 	}
+
+	taskRef := data.(*TaskRef)
+	taskRef.task.Cancel()
+	taskRef.task.Disarm()
+
+	// name 快照先于 reset（回调数据自持）
+	name := taskRef.task.GetMetadata().GetName()
+
+	// uniqued 模式：DeleteIf 校验 id 归属，防止误删已被新任务复占的映射
+	if s.cfg.uniqued {
+		s.uniqCache.DeleteIf(name, func(v any) bool {
+			vid, _ := v.(string)
+			return vid == id
+		})
+	}
+
+	taskRef.task.Wait()
+
+	// 胜出者补齐 Task 侧 teardown：reset 在摘除后、Put 前
+	taskRef.task.reset()
+	taskPool.Put(taskRef.task)
+
+	taskRef.Reset()
+	taskRefPool.Put(taskRef)
+
+	// 用户回调最后（状态清理先于回调）
+	s.cfg.callback.OnTaskRemoved(id, name)
 }
 
-// Count 是一个方法，用于获取调度器中的任务数量。
-// Count is a method used to get the number of tasks in the scheduler.
+// Count 返回调度器中的任务数量。
+// 逐段计数求和，非强一致点查。Stop 后返回 0，不检查 running 状态。
 func (s *Scheduler) Count() int {
-	// 返回 taskCache 中的元素数量。
-	// Return the number of elements in taskCache.
 	return s.taskCache.Count()
 }

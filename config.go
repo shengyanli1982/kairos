@@ -1,79 +1,62 @@
 package kairos
 
-// Config 是一个结构体，包含一个 Callback 类型的字段和一个布尔类型的字段。
-// Config is a struct that contains a field of type Callback and a field of type bool.
-type Config struct {
-	// callback 是一个 Callback 类型的字段，用于设置任务的回调函数。
-	// callback is a field of type Callback, used to set the callback functions for the task.
-	callback Callback
+import "time"
 
-	// uniqued 是一个布尔类型的字段，用于标识任务是否唯一。
-	// uniqued is a field of type bool, used to indicate whether the task is uniqued.
-	uniqued bool
+// Config 调度器配置
+type Config struct {
+	callback    Callback
+	uniqued     bool
+	execTimeout time.Duration
 }
 
-// NewConfig 是一个函数，用于创建一个新的 Config 实例
-// NewConfig is a function used to create a new instance of Config
+// NewConfig 创建 Config 实例
 func NewConfig() *Config {
-	// 返回一个新的 Config 实例，其中 callback 字段被设置为一个新的空任务回调
-	// Return a new instance of Config, where the callback field is set to a new empty task callback
 	return &Config{
 		callback: NewEmptyTaskCallback(),
 	}
 }
 
-// DefaultConfig 是一个函数，用于获取默认的 Config 实例
-// DefaultConfig is a function used to get the default instance of Config
+// DefaultConfig 默认 Config
 func DefaultConfig() *Config {
-	// 返回一个新的 Config 实例
-	// Return a new instance of Config
 	return NewConfig()
 }
 
-// WithCallback 是 Config 的一个方法，用于设置 Config 的 callback 字段
-// WithCallback is a method of Config, used to set the callback field of Config
+// WithCallback 设置回调函数
 func (c *Config) WithCallback(callback Callback) *Config {
-	// 设置 Config 的 callback 字段为传入的 callback 参数
-	// Set the callback field of Config to the passed-in callback parameter
 	c.callback = callback
-
-	// 返回 Config
-	// Return Config
 	return c
 }
 
-// WithUniqued 是一个方法，用于设置 Config 结构体中的 unique 字段。
-// WithUniqued is a method used to set the unique field in the Config struct.
-func (c *Config) WithUniqued(disable bool) *Config {
-	// 设置 unique 字段的值为 disable 参数的值。
-	// Set the value of the unique field to the value of the disable parameter.
-	c.uniqued = disable
-
-	// 返回 Config 结构体的指针。
-	// Return the pointer to the Config struct.
+// WithUniqued 设置任务唯一性：true 时同名任务禁止重复注册并触发 OnTaskDuplicated；
+// false（默认）允许同名共存。
+func (c *Config) WithUniqued(uniqued bool) *Config {
+	c.uniqued = uniqued
 	return c
 }
 
-// isConfigValid 是一个函数，用于检查 Config 实例是否有效
-// isConfigValid is a function used to check if the instance of Config is valid
+// WithExecTimeout 设置 handler 执行超时。
+// 零值/负值表示无界（Stop 可能无界等待，生产环境建议配置正值）。
+// d>0 时 execCtx 超时后取消，守约 handler 尽快返回解除阻塞；不强杀 goroutine。
+// execCtx 经 WithoutCancel 派生，不因 Stop 被取消，handler 最后应对动作可完成。
+func (c *Config) WithExecTimeout(d time.Duration) *Config {
+	c.execTimeout = d
+	return c
+}
+
+// isConfigValid 校验并快照 Config，返回供调度器持有的独立副本。
+// 快照后用户对原对象的修改不再影响调度器行为；callback 为接口仅拷贝引用。
+// nil 退化为默认配置；callback 缺失补默认实现；全程零写回用户对象。
 func isConfigValid(conf *Config) *Config {
-	// 如果 conf 不为 nil
-	// If conf is not nil
-	if conf != nil {
-		// 如果 conf 的 callback 字段为 nil
-		// If the callback field of conf is nil
-		if conf.callback == nil {
-			// 设置 conf 的 callback 字段为一个新的空任务回调
-			// Set the callback field of conf to a new empty task callback
-			conf.callback = NewEmptyTaskCallback()
-		}
-	} else {
-		// 如果 conf 为 nil，设置 conf 为默认的 Config 实例
-		// If conf is nil, set conf to the default instance of Config
-		conf = DefaultConfig()
+	if conf == nil {
+		return DefaultConfig()
 	}
-
-	// 返回 conf
-	// Return conf
-	return conf
+	snapshot := &Config{
+		callback:    conf.callback,
+		uniqued:     conf.uniqued,
+		execTimeout: conf.execTimeout,
+	}
+	if snapshot.callback == nil {
+		snapshot.callback = NewEmptyTaskCallback()
+	}
+	return snapshot
 }

@@ -1,55 +1,33 @@
 package kairos
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
-// WaitForContextDone 是一个只能接收的通道，用于等待上下文完成
-// WaitForContextDone is a receive-only channel used to wait for context completion
-type WaitForContextDone = <-chan struct{}
+// TaskHandleFunc 任务处理函数类型：接收执行上下文，返回数据和错误。
+// execCtx 经 WithoutCancel 派生，触发时必未取消；可选叠加 WithTimeout。
+// 守约实现应在 execCtx.Done() 后尽快返回（仅 ctx 取消，不强杀 goroutine）。
+type TaskHandleFunc = func(ctx context.Context) (data any, err error)
 
-// TaskHandleFunc 是一个函数类型，它接收一个 WaitForContextDone 参数，并返回一个接口类型的数据和一个错误
-// TaskHandleFunc is a function type that takes a WaitForContextDone parameter and returns an interface type data and an error
-type TaskHandleFunc = func(done WaitForContextDone) (data interface{}, err error)
-
-// Callback 是一个接口，定义了任务添加、执行和移除时的回调函数
-// Callback is an interface that defines the callback functions when a task is added, executed, and removed
+// Callback 任务生命周期回调接口。
+// 回调应快速返回；阻塞会阻塞对应流程。实现必须线程安全，可自多个 goroutine 并发调用。
+// Callback 实现不得调用 Stop（死锁风险）。用户回调永远排在状态变更之后。
+// executor 侧 OnTaskExecuted panic 被 recover 静默收口；其余路径 panic 自然传播。
 type Callback interface {
-	// OnTaskAdded 是当任务被添加时的回调函数，它接收任务 id、任务名称和执行时间作为参数
-	// OnTaskAdded is the callback function when a task is added, it takes the task id, task name, and execution time as parameters
 	OnTaskAdded(id, name string, execAt time.Time)
-
-	// OnTaskExecuted 是当任务被执行时的回调函数，它接收任务 id、任务名称、任务结果、原因和错误作为参数
-	// OnTaskExecuted is the callback function when a task is executed, it takes the task id, task name, task result, reason, and error as parameters
-	OnTaskExecuted(id, name string, result interface{}, reason, err error)
-
-	// OnTaskRemoved 是当任务被移除时的回调函数，它接收任务 id 和任务名称作为参数
-	// OnTaskRemoved is the callback function when a task is removed, it takes the task id and task name as parameters
+	OnTaskExecuted(id, name string, result any, reason, err error)
 	OnTaskRemoved(id, name string)
-
-	// OnTaskDuplicated 是当任务重复时的回调函数，它接收任务 id 和任务名称作为参数
-	// OnTaskDuplicated is the callback function when a task is duplicated, it takes the task id and task name as parameters
 	OnTaskDuplicated(id, name string)
 }
 
-// EmptyCallback 是一个空的回调实现，它的所有方法都是空操作
-// EmptyCallback is an empty callback implementation, all of its methods are no-ops
+// EmptyCallback 空回调实现
 type EmptyCallback struct{}
 
-// OnTaskExecuted 是 EmptyCallback 的一个方法，它是一个空操作
-// OnTaskExecuted is a method of EmptyCallback, it is a no-op
-func (EmptyCallback) OnTaskExecuted(id, name string, data interface{}, reason, err error) {}
+func (EmptyCallback) OnTaskExecuted(id, name string, result any, reason, err error) {}
+func (EmptyCallback) OnTaskRemoved(id, name string)                                {}
+func (EmptyCallback) OnTaskAdded(id, name string, execAt time.Time)                {}
+func (EmptyCallback) OnTaskDuplicated(id, name string)                              {}
 
-// OnTaskRemoved 是 EmptyCallback 的一个方法，它是一个空操作
-// OnTaskRemoved is a method of EmptyCallback, it is a no-op
-func (EmptyCallback) OnTaskRemoved(id, name string) {}
-
-// OnTaskAdded 是 EmptyCallback 的一个方法，它是一个空操作
-// OnTaskAdded is a method of EmptyCallback, it is a no-op
-func (EmptyCallback) OnTaskAdded(id, name string, execAt time.Time) {}
-
-// OnTaskDuplicated 是 EmptyCallback 的一个方法，它是一个空操作
-// OnTaskDuplicated is a method of EmptyCallback, it is a no-op
-func (EmptyCallback) OnTaskDuplicated(id, name string) {}
-
-// NewEmptyTaskCallback 是一个函数，它返回一个新的 EmptyCallback 实例
-// NewEmptyTaskCallback is a function that returns a new instance of EmptyCallback
+// NewEmptyTaskCallback 创建空回调实例
 func NewEmptyTaskCallback() *EmptyCallback { return &EmptyCallback{} }

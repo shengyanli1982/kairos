@@ -9,34 +9,53 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+// testStandardTaskCallback 断言正常到期路径 reason=nil
 type testStandardTaskCallback struct {
-	t *testing.T
+	EmptyCallback
+	t        *testing.T
+	executed chan struct{}
 }
 
-func (tc *testStandardTaskCallback) OnExecuted(id, name string, result any, reason, err error) {
-	// handle task callback logic here
+func (tc *testStandardTaskCallback) OnTaskExecuted(id, name string, result any, reason, err error) {
 	fmt.Printf("Task executed, id: %s, name: %s, data: %v, reason: %v, err: %v\n", id, name, result, reason, err)
-	assert.ErrorIs(tc.t, reason, ErrorTaskTimeout, "task should be canceled by timeout")
+	assert.Nil(tc.t, reason, "v2 正常到点触发 reason 必须为 nil")
+	tc.executed <- struct{}{}
 }
 
+// testEarlyStopTaskCallback 断言提前返回路径 reason=ErrTaskEarlyReturn
 type testEarlyStopTaskCallback struct {
-	t *testing.T
+	EmptyCallback
+	t        *testing.T
+	executed chan struct{}
 }
 
-func (tc *testEarlyStopTaskCallback) OnExecuted(id, name string, result any, reason, err error) {
-	// handle task callback logic here
+func (tc *testEarlyStopTaskCallback) OnTaskExecuted(id, name string, result any, reason, err error) {
 	fmt.Printf("Task executed, id: %s, name: %s, data: %v, reason: %v, err: %v\n", id, name, result, reason, err)
-	assert.ErrorIs(tc.t, reason, ErrorTaskEarlyReturn, "task should be canceled by self ctx cancel")
+	assert.ErrorIs(tc.t, reason, ErrTaskEarlyReturn, "task should be canceled by self ctx cancel")
+	tc.executed <- struct{}{}
 }
 
+// testParentCancelTaskCallback 断言父级取消路径 reason=ErrTaskCanceled
 type testParentCancelTaskCallback struct {
-	t *testing.T
+	EmptyCallback
+	t        *testing.T
+	executed chan struct{}
 }
 
-func (tc *testParentCancelTaskCallback) OnExecuted(id, name string, result any, reason, err error) {
-	// handle task callback logic here
+func (tc *testParentCancelTaskCallback) OnTaskExecuted(id, name string, result any, reason, err error) {
 	fmt.Printf("Task executed, id: %s, name: %s, data: %v, reason: %v, err: %v\n", id, name, result, reason, err)
-	assert.ErrorIs(tc.t, reason, ErrorTaskCanceled, "task should be canceled by parent ctx cancel")
+	assert.ErrorIs(tc.t, reason, ErrTaskCanceled, "task should be canceled by parent ctx cancel")
+	tc.executed <- struct{}{}
+}
+
+// waitExecuted 等待执行信号
+func waitExecuted(t *testing.T, executed chan struct{}) {
+	t.Helper()
+	select {
+	case <-executed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("task never executed within the guard window")
+	}
 }
 
 func TestTask_Standard(t *testing.T) {
@@ -45,17 +64,17 @@ func TestTask_Standard(t *testing.T) {
 		defer parentCancel()
 
 		name := "standard task"
-		handleFunc := func(done WaitForContextDone) (any, error) {
-			// handle task logic here
+		handleFunc := func(_ context.Context) (any, error) {
 			return "lee", nil
 		}
 
-		cb := testStandardTaskCallback{t: t}
+		cb := testStandardTaskCallback{t: t, executed: make(chan struct{}, 1)}
+		s := New(NewConfig().WithCallback(&cb))
 
-		task := NewTask(parentCtx, name, handleFunc).onExecuted(cb.OnExecuted)
-		defer task.EarlyReturn()
-
-		time.Sleep(time.Millisecond * 500)
+		task := newTask(parentCtx, name, handleFunc)
+		task.owner = s
+		task.start()
+		waitExecuted(t, cb.executed)
 	})
 
 	t.Run("timeout is greater than waiting", func(t *testing.T) {
@@ -63,18 +82,19 @@ func TestTask_Standard(t *testing.T) {
 		defer parentCancel()
 
 		name := "standard task"
-		handleFunc := func(done WaitForContextDone) (any, error) {
-			// handle task logic here
+		handleFunc := func(_ context.Context) (any, error) {
 			return "lee", nil
 		}
 
-		cb := testEarlyStopTaskCallback{t: t}
+		cb := testEarlyStopTaskCallback{t: t, executed: make(chan struct{}, 1)}
+		s := New(NewConfig().WithCallback(&cb))
 
-		task := NewTask(parentCtx, name, handleFunc).onExecuted(cb.OnExecuted)
-		defer task.EarlyReturn()
+		task := newTask(parentCtx, name, handleFunc)
+		task.owner = s
+		task.start()
+		task.EarlyReturn()
 
-		// timeout ctx not cancel, task should be executed after waiting. so trigger the early stop by self ctx
-		time.Sleep(time.Millisecond * 500)
+		waitExecuted(t, cb.executed)
 	})
 }
 
@@ -84,17 +104,19 @@ func TestTask_EarlyStop(t *testing.T) {
 		defer parentCancel()
 
 		name := "early stop task"
-		handleFunc := func(done WaitForContextDone) (any, error) {
-			// handle task logic here
+		handleFunc := func(_ context.Context) (any, error) {
 			return "lee", nil
 		}
 
-		cb := testEarlyStopTaskCallback{t: t}
+		cb := testEarlyStopTaskCallback{t: t, executed: make(chan struct{}, 1)}
+		s := New(NewConfig().WithCallback(&cb))
 
-		task := NewTask(parentCtx, name, handleFunc).onExecuted(cb.OnExecuted)
+		task := newTask(parentCtx, name, handleFunc)
+		task.owner = s
+		task.start()
 		task.EarlyReturn()
 
-		time.Sleep(time.Millisecond * 500)
+		waitExecuted(t, cb.executed)
 	})
 
 	t.Run("timeout is greater than waiting", func(t *testing.T) {
@@ -102,17 +124,19 @@ func TestTask_EarlyStop(t *testing.T) {
 		defer parentCancel()
 
 		name := "early stop task"
-		handleFunc := func(done WaitForContextDone) (any, error) {
-			// handle task logic here
+		handleFunc := func(_ context.Context) (any, error) {
 			return "lee", nil
 		}
 
-		cb := testEarlyStopTaskCallback{t: t}
+		cb := testEarlyStopTaskCallback{t: t, executed: make(chan struct{}, 1)}
+		s := New(NewConfig().WithCallback(&cb))
 
-		task := NewTask(parentCtx, name, handleFunc).onExecuted(cb.OnExecuted)
+		task := newTask(parentCtx, name, handleFunc)
+		task.owner = s
+		task.start()
 		task.EarlyReturn()
 
-		time.Sleep(time.Millisecond * 500)
+		waitExecuted(t, cb.executed)
 	})
 }
 
@@ -121,38 +145,38 @@ func TestTask_ParentCancel(t *testing.T) {
 		parentCtx, parentCancel := context.WithTimeout(context.Background(), time.Millisecond*200)
 
 		name := "parent cancel task"
-		handleFunc := func(done WaitForContextDone) (any, error) {
-			// handle task logic here
+		handleFunc := func(_ context.Context) (any, error) {
 			return "lee", nil
 		}
 
-		cb := testParentCancelTaskCallback{t: t}
+		cb := testParentCancelTaskCallback{t: t, executed: make(chan struct{}, 1)}
+		s := New(NewConfig().WithCallback(&cb))
 
-		task := NewTask(parentCtx, name, handleFunc).onExecuted(cb.OnExecuted)
-		defer task.EarlyReturn()
-
+		task := newTask(parentCtx, name, handleFunc)
+		task.owner = s
+		task.start()
 		parentCancel()
 
-		time.Sleep(time.Millisecond * 500)
+		waitExecuted(t, cb.executed)
 	})
 
 	t.Run("timeout is greater than waiting", func(t *testing.T) {
 		parentCtx, parentCancel := context.WithTimeout(context.Background(), time.Millisecond*1000)
 
 		name := "parent cancel task"
-		handleFunc := func(done WaitForContextDone) (any, error) {
-			// handle task logic here
+		handleFunc := func(_ context.Context) (any, error) {
 			return "lee", nil
 		}
 
-		cb := testParentCancelTaskCallback{t: t}
+		cb := testParentCancelTaskCallback{t: t, executed: make(chan struct{}, 1)}
+		s := New(NewConfig().WithCallback(&cb))
 
-		task := NewTask(parentCtx, name, handleFunc).onExecuted(cb.OnExecuted)
-		defer task.EarlyReturn()
-
+		task := newTask(parentCtx, name, handleFunc)
+		task.owner = s
+		task.start()
 		parentCancel()
 
-		time.Sleep(time.Millisecond * 500)
+		waitExecuted(t, cb.executed)
 	})
 }
 
@@ -161,47 +185,44 @@ func TestTask_WaitingForCtxDone(t *testing.T) {
 	defer parentCancel()
 
 	name := "waiting for ctx done task"
-	handleFunc := func(done WaitForContextDone) (any, error) {
-		for {
-			select {
-			case <-done:
-				return "lee", nil
-			default:
-				time.Sleep(time.Millisecond * 50)
-			}
+	handleFunc := func(ctx context.Context) (any, error) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		default:
 		}
+		return "lee", nil
 	}
 
-	cb := testEarlyStopTaskCallback{t: t}
+	cb := testEarlyStopTaskCallback{t: t, executed: make(chan struct{}, 1)}
+	s := New(NewConfig().WithCallback(&cb))
 
-	task := NewTask(parentCtx, name, handleFunc).onExecuted(cb.OnExecuted)
+	task := newTask(parentCtx, name, handleFunc)
+	task.owner = s
+	task.start()
 	task.EarlyReturn()
 
-	time.Sleep(time.Millisecond * 500)
+	waitExecuted(t, cb.executed)
 }
 
-func TestTask_onFinished(t *testing.T) {
-	t.Run("onFinished function is set correctly", func(t *testing.T) {
+// TestTask_CallbackOrder 验证回调次序：added → executed → removed
+func TestTask_CallbackOrder(t *testing.T) {
+	cb := &orderCallback{order: make(chan string, 4)}
+	s := New(NewConfig().WithCallback(cb))
+	defer s.Stop()
 
-		parentCtx, parentCancel := context.WithTimeout(context.Background(), time.Millisecond*200)
-		defer parentCancel()
+	_, err := s.Set("order task", func(_ context.Context) (any, error) {
+		return "lee", nil
+	}, time.Millisecond*50)
+	assert.Nil(t, err)
 
-		name := "onFinished task"
-		handleFunc := func(done WaitForContextDone) (any, error) {
-			// handle task logic here
-			return "lee", nil
+	// 事件按到达次序读取：added → executed → removed
+	for _, want := range []string{"added", "executed", "removed"} {
+		select {
+		case ev := <-cb.order:
+			assert.Equal(t, want, ev, "回调次序契约 violated：期望 %s 先到", want)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("callback event %s never fired", want)
 		}
-
-		finFunc := func(m *TaskMetadata) {
-			fmt.Printf("Task finished, id: %s, name: %s\n", m.id, m.name)
-		}
-
-		cb := testStandardTaskCallback{t: t}
-
-		task := NewTask(parentCtx, name, handleFunc).onExecuted(cb.OnExecuted).onFinished(finFunc)
-		defer task.EarlyReturn()
-
-		time.Sleep(time.Millisecond * 500)
-
-	})
+	}
 }
